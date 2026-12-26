@@ -18,6 +18,9 @@ class ThermostatScheduleEditor extends HTMLElement {
     this._active = 0;
     this._drafts = {};
     this._lastRaw = {};
+    this._lastScheduleGroup = null;
+    this._scheduleGroupOverride = "";
+    this._scheduleGroupBeforeOverride = "";
     this._signature = null;
     this._message = "";
     this._messageType = "info";
@@ -52,6 +55,9 @@ class ThermostatScheduleEditor extends HTMLElement {
       max_slots: 6,
       ...config,
     };
+    this._lastScheduleGroup = null;
+    this._scheduleGroupOverride = "";
+    this._scheduleGroupBeforeOverride = "";
 
     // Se la configurazione cambia, evita un indice di programma fuori range.
     if (this._active >= this._config.programs.length) {
@@ -67,17 +73,39 @@ class ThermostatScheduleEditor extends HTMLElement {
     this._hass = hass;
     if (!this._config) return;
 
+    const reportedGroup = this._scheduleGroup(hass, false);
+    if (reportedGroup === this._scheduleGroupOverride) {
+      this._scheduleGroupOverride = "";
+      this._scheduleGroupBeforeOverride = "";
+    } else if (
+      this._scheduleGroupOverride &&
+      reportedGroup !== this._scheduleGroupBeforeOverride
+    ) {
+      this._scheduleGroupOverride = "";
+      this._scheduleGroupBeforeOverride = "";
+    }
+
+    const scheduleGroup = this._scheduleGroup();
+    const scheduleGroupChanged =
+      this._lastScheduleGroup !== null &&
+      scheduleGroup !== this._lastScheduleGroup;
+    this._lastScheduleGroup = scheduleGroup;
+
     const signature = [];
+    signature.push(scheduleGroup);
+
+    const groupStatesAreCurrent =
+      !this._scheduleGroupOverride || reportedGroup === this._scheduleGroupOverride;
 
     this._config.programs.forEach((program) => {
       const entity = hass.states[program.entity];
 
       signature.push(entity ? String(entity.state ?? "") : "\u0000missing");
 
-      if (!entity) return;
+      if (!entity || !groupStatesAreCurrent) return;
 
       const raw = String(entity.state ?? "").trim();
-      const key = program.entity;
+      const key = this._draftKey(program, scheduleGroup);
 
       if (this._lastRaw[key] !== raw) {
         this._lastRaw[key] = raw;
@@ -88,6 +116,7 @@ class ThermostatScheduleEditor extends HTMLElement {
             slots: this._parse(raw),
             dirty: false,
             raw,
+            group: scheduleGroup,
             externalChange: false,
             error: "",
           };
@@ -96,6 +125,20 @@ class ThermostatScheduleEditor extends HTMLElement {
         }
       }
     });
+
+    if (this._config.active_schedule_group_entity) {
+      const activeGroup = hass.states[this._config.active_schedule_group_entity];
+      signature.push(activeGroup ? String(activeGroup.state ?? "") : "\u0000missing");
+    }
+
+    if (scheduleGroupChanged) {
+      this._pendingRemove = null;
+      const hasDirtyDrafts = this._hasDirtyDrafts();
+      this._message = hasDirtyDrafts
+        ? "Gruppo cambiato. Le modifiche non salvate restano associate ai rispettivi gruppi."
+        : "Gruppo di programmazione cambiato.";
+      this._messageType = hasDirtyDrafts ? "warning" : "info";
+    }
 
     // Ridisegna solo se è cambiato qualcosa di rilevante: evita di ricreare
     // la card a ogni aggiornamento di Home Assistant (perdita di focus e scroll).
@@ -106,12 +149,28 @@ class ThermostatScheduleEditor extends HTMLElement {
     // Non ricreare la card mentre l'utente sta modificando un campo.
     const activeElement = this.shadowRoot.activeElement;
 
-    if (activeElement?.matches?.("input[data-field]")) {
+    if (!scheduleGroupChanged && activeElement?.matches?.("input[data-field]")) {
       return;
     }
 
     this._signature = signatureKey;
     this._render();
+  }
+
+  _scheduleGroup(hass = this._hass, useOverride = true) {
+    const entityId = this._config?.edit_schedule_group_entity;
+    if (!entityId) return "";
+    if (useOverride && this._scheduleGroupOverride) return this._scheduleGroupOverride;
+
+    return String(hass?.states?.[entityId]?.state ?? "");
+  }
+
+  _draftKey(program, group = this._scheduleGroup()) {
+    return group ? `${group}:${program.entity}` : program.entity;
+  }
+
+  _hasDirtyDrafts() {
+    return Object.values(this._drafts).some((draft) => draft.dirty);
   }
 
   getCardSize() {
@@ -162,20 +221,22 @@ class ThermostatScheduleEditor extends HTMLElement {
 
   _draft() {
     const key = this._key();
+    const draftKey = this._draftKey({ entity: key });
 
-    if (!this._drafts[key]) {
+    if (!this._drafts[draftKey]) {
       const raw = String(this._hass?.states?.[key]?.state ?? "").trim();
 
-      this._drafts[key] = {
+      this._drafts[draftKey] = {
         slots: this._parse(raw),
         dirty: false,
         raw,
+        group: this._scheduleGroup(),
         externalChange: false,
         error: "",
       };
     }
 
-    return this._drafts[key];
+    return this._drafts[draftKey];
   }
 
   _escape(value) {
@@ -202,6 +263,7 @@ class ThermostatScheduleEditor extends HTMLElement {
   // tpwgzba  = 20 oppure 20.5
   _format(program) {
     if (program.format) return program.format;
+    if (this._config.edit_schedule_group_entity) return "tpwgzba";
 
     // Rilevamento automatico dal contenuto dell'entità
     const raw = String(
@@ -239,8 +301,15 @@ class ThermostatScheduleEditor extends HTMLElement {
   // Stato di disponibilità dell'entità (stringa vuota = tutto ok).
   _status(program) {
     const entityState = this._hass?.states?.[program.entity];
+    const editGroupEntity = this._config.edit_schedule_group_entity;
 
     if (!this._hass) return "Connessione a Home Assistant…";
+    if (editGroupEntity && !this._hass.states[editGroupEntity]) {
+      return `Entità non trovata: ${editGroupEntity}`;
+    }
+    if (editGroupEntity && !["1", "2", "3"].includes(this._scheduleGroup())) {
+      return "Gruppo di programmazione non disponibile. Seleziona un gruppo da 1 a 3.";
+    }
     if (!entityState) return `Entità non trovata: ${program.entity}`;
     if (entityState.state === "unknown" || entityState.state === "unavailable") {
       return "Entità non disponibile";
@@ -344,22 +413,24 @@ class ThermostatScheduleEditor extends HTMLElement {
     if (this._active >= programs.length) this._active = 0;
 
     const activeProgram = programs[this._active] || programs[0];
+    const activeProgramKey = this._draftKey(activeProgram);
 
-    if (!this._drafts[activeProgram.entity]) {
+    if (!this._drafts[activeProgramKey]) {
       const raw = String(
         this._hass?.states?.[activeProgram.entity]?.state ?? ""
       ).trim();
 
-      this._drafts[activeProgram.entity] = {
+      this._drafts[activeProgramKey] = {
         slots: this._parse(raw),
         dirty: false,
         raw,
+        group: this._scheduleGroup(),
         externalChange: false,
         error: "",
       };
     }
 
-    const draft = this._drafts[activeProgram.entity];
+    const draft = this._drafts[activeProgramKey];
 
     const minTemp = activeProgram.min_temp ?? this._config.min_temp;
     const maxTemp = activeProgram.max_temp ?? this._config.max_temp;
@@ -369,6 +440,25 @@ class ThermostatScheduleEditor extends HTMLElement {
     const status = this._status(activeProgram);
 
     const manyTabs = programs.length > 4;
+    const editGroup = this._scheduleGroup();
+    const activeGroup = this._config.active_schedule_group_entity
+      ? this._hass?.states?.[this._config.active_schedule_group_entity]?.state
+      : null;
+    const groupControls = this._config.edit_schedule_group_entity ? `
+      <div class="schedule-controls">
+        <label>
+          Gruppo da modificare
+          <select data-role="schedule-group" ${this._busy ? "disabled" : ""}>
+            ${["1", "2", "3"].map((group) => `
+              <option value="${group}" ${String(editGroup) === group ? "selected" : ""}>Programma ${group}</option>
+            `).join("")}
+          </select>
+        </label>
+        ${this._config.active_schedule_group_entity
+          ? `<span>Gruppo attivo in modalità Auto: ${this._escape(activeGroup ?? "non disponibile")}</span>`
+          : ""}
+      </div>
+    ` : "";
 
     const tabs = programs.map((p, i) => {
       const name = String(p.name || p.entity);
@@ -379,13 +469,14 @@ class ThermostatScheduleEditor extends HTMLElement {
         class="tab ${i === this._active ? "active" : ""}"
         data-action="program"
         data-index="${i}"
+        ${this._busy ? "disabled" : ""}
         title="${this._escape(name)}">
         <span class="full">${this._escape(name)}</span><span class="short">${this._escape(short)}</span>
       </button>
     `;
     }).join("");
 
-    const pendingIndex = this._pendingRemove?.key === activeProgram.entity
+    const pendingIndex = this._pendingRemove?.key === activeProgramKey
       ? this._pendingRemove.index
       : -1;
 
@@ -397,6 +488,7 @@ class ThermostatScheduleEditor extends HTMLElement {
             data-field="time"
             data-index="${i}"
             aria-label="Orario fascia ${i + 1}"
+            ${this._busy ? "disabled" : ""}
             value="${this._escape(slot.time)}">
 
           <button
@@ -404,6 +496,7 @@ class ThermostatScheduleEditor extends HTMLElement {
             title="Elimina fascia ${i + 1}"
             data-action="remove"
             data-index="${i}"
+            ${this._busy ? "disabled" : ""}
             aria-label="Elimina fascia ${i + 1}">
             <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
               <path fill="currentColor" d="M9 3v1H4v2h1v13a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V6h1V4h-5V3H9zm-2 3h10v13H7V6zm2 2v9h2V8H9zm4 0v9h2V8h-2z"/>
@@ -421,6 +514,7 @@ class ThermostatScheduleEditor extends HTMLElement {
             data-field="temp"
             data-index="${i}"
             aria-label="Temperatura fascia ${i + 1}"
+            ${this._busy ? "disabled" : ""}
             value="${this._escape(slot.temp)}">
           <b>°C</b>
         </div>
@@ -429,8 +523,8 @@ class ThermostatScheduleEditor extends HTMLElement {
         <div class="confirm" role="alertdialog" aria-label="Conferma eliminazione fascia ${i + 1}">
           <div class="confirm-text">Eliminare la fascia ${i + 1}?</div>
           <div class="confirm-actions">
-            <button class="confirm-btn" data-action="remove-cancel">Annulla</button>
-            <button class="confirm-btn danger" data-action="remove-confirm" data-index="${i}">Elimina</button>
+            <button class="confirm-btn" data-action="remove-cancel" ${this._busy ? "disabled" : ""}>Annulla</button>
+            <button class="confirm-btn danger" data-action="remove-confirm" data-index="${i}" ${this._busy ? "disabled" : ""}>Elimina</button>
           </div>
         </div>` : ""}
       </div>
@@ -589,6 +683,31 @@ class ThermostatScheduleEditor extends HTMLElement {
         .section-title {
           font-size: 14px;
           font-weight: 600;
+        }
+
+        .schedule-controls {
+          display: flex;
+          align-items: end;
+          flex-wrap: wrap;
+          gap: 8px 14px;
+          color: var(--secondary-text-color);
+          font-size: 13px;
+        }
+
+        .schedule-controls label {
+          display: grid;
+          gap: 4px;
+        }
+
+        .schedule-controls select {
+          min-width: 150px;
+          height: 36px;
+          padding: 0 10px;
+          border: 1px solid var(--divider-color);
+          border-radius: 8px;
+          background: var(--ha-card-background, var(--card-background-color));
+          color: var(--primary-text-color);
+          font: inherit;
         }
 
         .badge {
@@ -972,6 +1091,8 @@ class ThermostatScheduleEditor extends HTMLElement {
 
           ${programs.length > 1 ? `<div class="tabs-box"><div class="tabs" data-many="${manyTabs}">${tabs}</div></div>` : ""}
 
+          ${groupControls}
+
           <div class="notice-slot" data-role="notice">${this._notice(draft, status)}</div>
 
           <div>
@@ -995,7 +1116,7 @@ class ThermostatScheduleEditor extends HTMLElement {
               <button
                 class="chip"
                 data-action="add"
-                ${draft.slots.length >= maxSlots ? "disabled" : ""}>
+                ${draft.slots.length >= maxSlots || this._busy ? "disabled" : ""}>
                 ＋ Aggiungi
               </button>
             </div>
@@ -1037,6 +1158,11 @@ class ThermostatScheduleEditor extends HTMLElement {
     this.shadowRoot.querySelectorAll("input[data-field]").forEach((el) => {
       el.addEventListener("change", (ev) => this._onFieldChange(ev.currentTarget));
     });
+
+    this.shadowRoot.querySelector('[data-role="schedule-group"]')?.addEventListener(
+      "change",
+      (ev) => this._selectScheduleGroup(ev.currentTarget.value)
+    );
   }
 
   // Aggiorna solo le parti dinamiche (grafico, messaggi, pulsante Salva)
@@ -1057,7 +1183,130 @@ class ThermostatScheduleEditor extends HTMLElement {
     if (save) save.disabled = !draft.dirty || this._busy || !!status;
   }
 
+  async _selectScheduleGroup(group) {
+    const entityId = this._config.edit_schedule_group_entity;
+    if (this._busy || !entityId || !["1", "2", "3"].includes(group)) return;
+
+    if (group === this._scheduleGroup()) return;
+
+    const hasPendingDrafts = this._hasDirtyDrafts();
+    const domain = entityId.split(".")[0];
+    if (!domain) {
+      this._message = "Entità del gruppo di programmazione non valida.";
+      this._messageType = "error";
+      this._render();
+      return;
+    }
+
+    this._busy = true;
+    this._message = "";
+    this._pendingRemove = null;
+    this._render();
+
+    try {
+      const before = await this._hass.callWS({ type: "get_states" });
+      const beforeById = new Map(before.map((state) => [state.entity_id, state]));
+      const missingEntities = [
+        entityId,
+        ...this._config.programs.map((program) => program.entity),
+      ].filter((id) => !beforeById.has(id));
+
+      if (missingEntities.length) {
+        throw new Error(`Entità non trovate: ${missingEntities.join(", ")}`);
+      }
+
+      this._scheduleGroupBeforeOverride = String(beforeById.get(entityId).state ?? "");
+      await this._hass.callService(domain, "select_option", {
+        entity_id: entityId,
+        option: group,
+      });
+
+      const deadline = Date.now() + 10000;
+      let states;
+      let schedulesUpdated = false;
+
+      while (Date.now() < deadline) {
+        states = await this._hass.callWS({ type: "get_states" });
+        const statesById = new Map(states.map((state) => [state.entity_id, state]));
+
+        const groupState = statesById.get(entityId);
+        const groupSelected = String(groupState?.state ?? "") === group;
+
+        schedulesUpdated = this._config.programs.every((program) => {
+          const current = statesById.get(program.entity);
+          const previous = beforeById.get(program.entity);
+          if (!current || !previous) return false;
+
+          if (current.last_reported && previous.last_reported) {
+            return (
+              current.last_reported !== previous.last_reported ||
+              String(current.state ?? "") !== String(previous.state ?? "")
+            );
+          }
+
+          return (
+            String(current.state ?? "") === String(previous.state ?? "") ||
+            current.last_updated !== previous.last_updated
+          );
+        });
+
+        if (groupSelected && schedulesUpdated) break;
+
+        await new Promise((resolve) => setTimeout(resolve, 500));
+      }
+
+      const statesById = new Map(states?.map((state) => [state.entity_id, state]) || []);
+      const selectedGroup = statesById.get(entityId);
+      if (String(selectedGroup?.state ?? "") !== group || !schedulesUpdated) {
+        throw new Error(
+          "Home Assistant non ha ancora aggiornato il gruppo e le fasce. Attendi qualche secondo e riprova."
+        );
+      }
+
+      this._scheduleGroupOverride = group;
+
+      this._config.programs.forEach((program) => {
+        const entity = statesById.get(program.entity);
+        const raw = String(entity.state ?? "").trim();
+        const key = this._draftKey(program, group);
+        const draft = this._drafts[key];
+
+        if (!draft || !draft.dirty) {
+          this._drafts[key] = {
+            slots: this._parse(raw),
+            dirty: false,
+            raw,
+            group,
+            externalChange: false,
+            error: "",
+          };
+        } else if (draft.raw !== raw) {
+          draft.externalChange = true;
+        }
+
+        this._lastRaw[key] = raw;
+      });
+
+      this._message = hasPendingDrafts
+        ? `Programma ${group} pronto. Le modifiche non salvate restano associate ai rispettivi gruppi.`
+        : `Programma ${group} pronto per la modifica.`;
+      this._messageType = hasPendingDrafts ? "warning" : "info";
+
+    } catch (err) {
+      this._scheduleGroupOverride = "";
+      this._scheduleGroupBeforeOverride = "";
+      this._message = `Errore durante il cambio programma: ${err?.message || err}`;
+      this._messageType = "error";
+
+    } finally {
+      this._busy = false;
+      this._render();
+    }
+  }
+
   _onFieldChange(input) {
+    if (this._busy) return;
+
     const draft = this._draft();
     const index = Number(input.dataset.index);
     const field = input.dataset.field;
@@ -1084,6 +1333,8 @@ class ThermostatScheduleEditor extends HTMLElement {
 
   _onAction(button) {
     const action = button.dataset.action;
+    if (this._busy) return;
+
     const draft = this._draft();
     const program = this._config.programs[this._active];
 
@@ -1132,7 +1383,7 @@ class ThermostatScheduleEditor extends HTMLElement {
     // Il cestino chiede prima conferma: l'eliminazione avviene solo con "Elimina".
     if (action === "remove") {
       this._pendingRemove = {
-        key: program.entity,
+        key: this._draftKey(program),
         index: Number(button.dataset.index),
       };
 
@@ -1181,6 +1432,16 @@ class ThermostatScheduleEditor extends HTMLElement {
         type: "get_states",
       });
 
+      const scheduleGroup = this._scheduleGroup();
+      if (this._config.edit_schedule_group_entity) {
+        const groupState = states.find(
+          (item) => item.entity_id === this._config.edit_schedule_group_entity
+        );
+        if (String(groupState?.state ?? "") !== scheduleGroup) {
+          throw new Error("Il gruppo di programmazione è cambiato. Riprova a ricaricare.");
+        }
+      }
+
       const entity = states.find(
         (item) => item.entity_id === program.entity
       );
@@ -1190,16 +1451,18 @@ class ThermostatScheduleEditor extends HTMLElement {
       }
 
       const raw = String(entity.state ?? "").trim();
+      const key = this._draftKey(program, scheduleGroup);
 
-      this._drafts[program.entity] = {
+      this._drafts[key] = {
         slots: this._parse(raw),
         dirty: false,
         raw,
+        group: scheduleGroup,
         externalChange: false,
         error: "",
       };
 
-      this._lastRaw[program.entity] = raw;
+      this._lastRaw[key] = raw;
 
       this._message = "Programmazione ricaricata dall'entità.";
       this._messageType = "info";
@@ -1220,6 +1483,13 @@ class ThermostatScheduleEditor extends HTMLElement {
     const step = Number(program.step ?? this._config.step);
     const maxSlots = this._maxSlots(program);
     const format = this._format(program);
+    const scheduleGroup = this._scheduleGroup();
+
+    if (this._config.edit_schedule_group_entity && draft.group !== scheduleGroup) {
+      draft.error = "Il gruppo di programmazione è cambiato. Ricarica le fasce prima di salvare.";
+      this._render();
+      return;
+    }
 
     if (draft.slots.length > maxSlots) {
       return this._setError(`Hai superato il limite di ${maxSlots} fasce.`);
@@ -1291,7 +1561,7 @@ class ThermostatScheduleEditor extends HTMLElement {
       draft.externalChange = false;
       draft.error = "";
 
-      this._lastRaw[program.entity] = value;
+      this._lastRaw[this._draftKey(program, scheduleGroup)] = value;
 
       this._message = "Programmazione salvata correttamente.";
       this._messageType = "info";

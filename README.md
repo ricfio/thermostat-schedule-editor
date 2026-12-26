@@ -73,8 +73,10 @@ programs:
 | `min_temp` | numero | `5` | Temperatura minima consentita |
 | `max_temp` | numero | `30` | Temperatura massima consentita |
 | `step` | numero | `0.5` | Passo delle temperature |
-| `max_slots` | numero | `6` | Numero massimo di fasce per programma |
+| `max_slots` | numero | `6` | Numero massimo di fasce per programma. Per TP-WGZBA il valore predefinito è `12` |
 | `default_temp` | numero | `20` | Temperatura di una fascia appena aggiunta |
+| `edit_schedule_group_entity` | entità | – | Entità `select.*` TP-WGZBA `schedule_group_to_edit`; mostra il selettore dei tre gruppi |
+| `active_schedule_group_entity` | entità | – | Entità `select.*` TP-WGZBA `schedule_active_group`; mostra quale gruppo è attivo in modalità Auto |
 
 ### Opzioni di ogni programma
 
@@ -82,7 +84,7 @@ programs:
 |---|---|---|
 | `entity` | testo | **Obbligatorio.** Entità `text.*` o `input_text.*` che contiene la programmazione |
 | `name` | testo | Nome mostrato nella tab |
-| `format` | `celsius`, `trvzb`, `tpwgzba` | Formato di salvataggio. Se omesso viene rilevato dal contenuto attuale dell'entità |
+| `format` | `celsius`, `trvzb`, `tpwgzba` | Formato di salvataggio. Se omesso viene rilevato dal contenuto; TRVZB e TP-WGZBA hanno lo stesso formato testuale, quindi specificare `tpwgzba` oppure configurare `edit_schedule_group_entity` |
 | `service` | testo | Servizio usato per salvare. Predefinito `text.set_value` per le entità `text.*`, altrimenti `input_text.set_value` |
 | `min_temp`, `max_temp`, `step`, `max_slots`, `default_temp` | numero | Sovrascrivono i valori della card per questo programma |
 
@@ -94,7 +96,7 @@ Formati:
 | `trvzb` | `00:00/18 06:30/21` |
 | `tpwgzba` | `00:00/18 06:30/21` (limite predefinito di 12 fasce) |
 
-Con `trvzb` e `tpwgzba` deve esserci una fascia alle `00:00`.
+Con `trvzb` e `tpwgzba` deve esserci una fascia alle `00:00`. Per TP-WGZBA il limite è 12 fasce, a meno che `max_slots` sia impostato esplicitamente nel programma.
 
 ### Esempio per 7 giorni con Sonoff TP-WGZBA
 
@@ -105,6 +107,8 @@ title: Programmazione riscaldamento
 min_temp: 5
 max_temp: 30
 step: 0.5
+edit_schedule_group_entity: select.<nome_dispositivo>_schedule_group_to_edit
+active_schedule_group_entity: select.<nome_dispositivo>_schedule_active_group
 programs:
   - name: Lunedì
     entity: text.tpwgzba_schedule_monday
@@ -128,6 +132,8 @@ programs:
     entity: text.tpwgzba_schedule_sunday
     format: tpwgzba
 ```
+
+Il selettore **Gruppo da modificare** cambia il gruppo TP-WGZBA le cui fasce settimanali vengono mostrate e salvate. La card mostra anche il gruppo attivo in modalità Auto, senza cambiarlo. Le modifiche non salvate restano associate al gruppo in cui sono state fatte; dopo il cambio la card attende l'aggiornamento delle entità settimanali prima di mostrare i nuovi dati.
 
 SonOff TRVZB
 
